@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import { useTheme } from "next-themes";
 import {
@@ -10,6 +10,8 @@ import {
   Image as ImageIcon,
   Loader2,
   Moon,
+  Play,
+  RefreshCw,
   Send,
   ShieldAlert,
   Sparkles,
@@ -33,9 +35,9 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 interface GateResponse {
   latency_ms: number;
-  answer_template: string;
   anchors: string[];
   fallback: boolean;
+  response: string;
 }
 
 interface GateLogEntry extends GateResponse {
@@ -46,10 +48,11 @@ interface GateLogEntry extends GateResponse {
 interface MediaResponse {
   raw: string;
   parsed: {
-    action?: string;
+    action?: "audio" | "image" | "text" | string;
     freq_hz?: number;
     duration_s?: number;
     prompt?: string;
+    response?: string;
     [key: string]: unknown;
   } | null;
   latency_ms: number;
@@ -58,9 +61,14 @@ interface MediaResponse {
 
 const PRESETS = [
   {
-    label: "Hover Overheat",
+    label: "Hover / Stuck",
     telemetry: '{"battery_pct": 52, "velocity": 0.0, "motor_temp": 65.0}',
     query: "Why is the drone hovering?",
+  },
+  {
+    label: "Stuck Overheat",
+    telemetry: '{"battery_pct": 52, "velocity": 0.0, "motor_temp": 65.0}',
+    query: "Why is the drone stuck while motor temp rises?",
   },
   {
     label: "Low Battery",
@@ -74,93 +82,207 @@ const PRESETS = [
   },
 ];
 
-function simulateGateFallback(
-  telemetry: { battery_pct?: number; velocity?: number; motor_temp?: number },
-  query: string
-): GateResponse | null {
-  const lower = query.toLowerCase();
-  const isOod = ["bees", "weather", "poem"].some((kw) => lower.includes(kw));
-  if (isOod) {
-    return {
-      latency_ms: 0.015,
-      anchors: [],
-      fallback: true,
-      answer_template: "Out of domain. Routing to general LLM.",
-    };
+function encodeSineWavBlob(freqHz: number, durationS: number, sampleRate = 44100): Blob {
+  const safeFreq = Math.max(50, Math.min(freqHz || 1000, 12000));
+  const safeDur = Math.max(0.1, Math.min(durationS || 1, 10));
+  const numSamples = Math.floor(sampleRate * safeDur);
+  const samples = new Float32Array(numSamples);
+  for (let i = 0; i < numSamples; i++) {
+    samples[i] = 0.5 * Math.sin((2 * Math.PI * safeFreq * i) / sampleRate);
   }
-  if (
-    Number(telemetry.velocity) === 0 &&
-    Number(telemetry.motor_temp) > 50 &&
-    (lower.includes("hover") ||
-      lower.includes("stuck") ||
-      lower.includes("velocity") ||
-      lower.includes("move"))
-  ) {
-    return {
-      latency_ms: 0.014,
-      anchors: ["stuck_overheat"],
-      fallback: false,
-      answer_template: "Drone is grounded. Motors overheating. Action: Cut throttle.",
-    };
+  const buffer = new ArrayBuffer(44 + numSamples * 2);
+  const view = new DataView(buffer);
+  const writeStr = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+  };
+  writeStr(0, "RIFF");
+  view.setUint32(4, 36 + numSamples * 2, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, "data");
+  view.setUint32(40, numSamples * 2, true);
+  for (let i = 0; i < numSamples; i++) {
+    const s = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
   }
-  return null;
+  return new Blob([buffer], { type: "audio/wav" });
 }
 
 export function VegaDashboard() {
-  const { theme, setTheme } = useTheme();
+  const { resolvedTheme, setTheme } = useTheme();
   const [mounted, setMounted] = useState(false);
 
-  // Tab 1 state
+  // Tab 1 state (Real WASM Web Worker)
   const [telemetryJson, setTelemetryJson] = useState(PRESETS[0].telemetry);
   const [gateQuery, setGateQuery] = useState(PRESETS[0].query);
   const [gateLoading, setGateLoading] = useState(false);
-  const [gateError, setGateError] = useState<string | null>(null);
   const [latestGate, setLatestGate] = useState<GateResponse | null>(null);
   const [gateHistory, setGateHistory] = useState<GateLogEntry[]>([]);
+  const workerRef = useRef<Worker | null>(null);
 
-  // Tab 2 state
+  // Tab 2 state (Ollama + Web Audio API + Pollinations retry)
   const [mediaPrompt, setMediaPrompt] = useState("create a drone with bees");
   const [mediaLoading, setMediaLoading] = useState(false);
   const [mediaError, setMediaError] = useState<string | null>(null);
   const [mediaResult, setMediaResult] = useState<MediaResponse | null>(null);
 
+  // Audio state
+  const [wavDownloadUrl, setWavDownloadUrl] = useState<string | null>(null);
+  const [isPlayingAudio, setIsPlayingAudio] = useState(false);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const animFrameRef = useRef<number | null>(null);
+
+  // Image retry state
+  const [imgStatus, setImgStatus] = useState<"idle" | "loading" | "loaded" | "error">("idle");
+  const [imgRetries, setImgRetries] = useState(0);
+  const [imgSeed, setImgSeed] = useState(() => Math.floor(Math.random() * 1_000_000));
+
   useEffect(() => {
     setMounted(true);
+    return () => {
+      workerRef.current?.terminate();
+      if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
+    };
   }, []);
 
-  const handleGateSubmit = async (e: React.FormEvent) => {
+  useEffect(() => {
+    return () => {
+      if (wavDownloadUrl) URL.revokeObjectURL(wavDownloadUrl);
+    };
+  }, [wavDownloadUrl]);
+
+  const playWebAudioTone = useCallback((freqHz: number, durationS: number) => {
+    if (typeof window === "undefined") return;
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+
+    if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
+
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 1024;
+
+    const safeFreq = Math.max(50, Math.min(freqHz || 1000, 12000));
+    const safeDur = Math.max(0.1, Math.min(durationS || 1, 10));
+
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(safeFreq, ctx.currentTime);
+    gain.gain.setValueAtTime(0.25, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + safeDur);
+
+    osc.connect(gain);
+    gain.connect(analyser);
+    analyser.connect(ctx.destination);
+
+    setIsPlayingAudio(true);
+    osc.start();
+    osc.stop(ctx.currentTime + safeDur);
+
+    const dataArray = new Uint8Array(analyser.frequencyBinCount);
+    const drawWaveform = () => {
+      const canvas = canvasRef.current;
+      if (canvas) {
+        const c2d = canvas.getContext("2d");
+        if (c2d) {
+          analyser.getByteTimeDomainData(dataArray);
+          c2d.clearRect(0, 0, canvas.width, canvas.height);
+          c2d.lineWidth = 2;
+          c2d.strokeStyle = "#10b981";
+          c2d.beginPath();
+          const sliceWidth = canvas.width / dataArray.length;
+          let x = 0;
+          for (let i = 0; i < dataArray.length; i++) {
+            const v = dataArray[i] / 128.0;
+            const y = (v * canvas.height) / 2;
+            if (i === 0) c2d.moveTo(x, y);
+            else c2d.lineTo(x, y);
+            x += sliceWidth;
+          }
+          c2d.lineTo(canvas.width, canvas.height / 2);
+          c2d.stroke();
+        }
+      }
+      animFrameRef.current = requestAnimationFrame(drawWaveform);
+    };
+    drawWaveform();
+
+    osc.onended = () => {
+      setIsPlayingAudio(false);
+      if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
+      ctx.close().catch(() => {});
+    };
+  }, []);
+
+  const handleGateSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    setGateError(null);
     setGateLoading(true);
 
     try {
-      const parsed = JSON.parse(telemetryJson);
-      const simulated = simulateGateFallback(parsed, gateQuery);
-
-      let data: GateResponse;
-      if (simulated) {
-        data = simulated;
-      } else {
-        const res = await fetch("/api/vega-gate", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ telemetry: parsed, query: gateQuery }),
-        });
-        const apiData = await res.json();
-        if (!res.ok) {
-          throw new Error(apiData.error || "Gate evaluation failed");
-        }
-        data = apiData;
+      if (!workerRef.current) {
+        workerRef.current = new Worker(
+          new URL("../public/worker/swarm.worker.ts", import.meta.url)
+        );
       }
 
-      setLatestGate(data);
-      setGateHistory((prev) => [
-        { ...data, id: `${Date.now()}`, query: gateQuery },
-        ...prev.slice(0, 19),
-      ]);
-    } catch (err) {
-      setGateError(err instanceof Error ? err.message : "Invalid telemetry JSON");
-    } finally {
+      const worker = workerRef.current;
+
+      const applyFallbackUnknown = () => {
+        const fallbackResult: GateResponse = {
+          latency_ms: 0,
+          anchors: [],
+          fallback: false,
+          response: "Insufficient data. No verified anchors matched.",
+        };
+        setLatestGate(fallbackResult);
+        setGateHistory((prev) => [
+          { ...fallbackResult, id: `${Date.now()}`, query: gateQuery },
+          ...prev.slice(0, 19),
+        ]);
+        setGateLoading(false);
+      };
+
+      worker.onmessage = (event: MessageEvent<GateResponse>) => {
+        const data = event.data;
+        if (!data || typeof data.response !== "string") {
+          applyFallbackUnknown();
+          return;
+        }
+        const normalized: GateResponse = {
+          latency_ms: Number(data.latency_ms ?? 0),
+          anchors: Array.isArray(data.anchors) ? data.anchors : [],
+          fallback: Boolean(data.fallback),
+          response: data.response || "Insufficient data. No verified anchors matched.",
+        };
+        setLatestGate(normalized);
+        setGateHistory((prev) => [
+          { ...normalized, id: `${Date.now()}`, query: gateQuery },
+          ...prev.slice(0, 19),
+        ]);
+        setGateLoading(false);
+      };
+
+      worker.onerror = () => {
+        applyFallbackUnknown();
+      };
+
+      worker.postMessage({ telemetry: telemetryJson, query: gateQuery });
+    } catch {
+      const fallbackResult: GateResponse = {
+        latency_ms: 0,
+        anchors: [],
+        fallback: false,
+        response: "Insufficient data. No verified anchors matched.",
+      };
+      setLatestGate(fallbackResult);
       setGateLoading(false);
     }
   };
@@ -171,6 +293,13 @@ export function VegaDashboard() {
 
     setMediaError(null);
     setMediaLoading(true);
+    setImgStatus("idle");
+    setImgRetries(0);
+
+    if (wavDownloadUrl) {
+      URL.revokeObjectURL(wavDownloadUrl);
+      setWavDownloadUrl(null);
+    }
 
     try {
       const res = await fetch("/api/vega-media", {
@@ -182,7 +311,20 @@ export function VegaDashboard() {
       if (!res.ok) {
         throw new Error(data.error || "Media generation failed");
       }
+
       setMediaResult(data);
+
+      if (data.parsed?.action === "image" && data.parsed.prompt) {
+        setImgSeed(Math.floor(Math.random() * 1_000_000));
+        setImgRetries(0);
+        setImgStatus("loading");
+      } else if (data.parsed?.action === "audio") {
+        const freq = Number(data.parsed.freq_hz ?? 1000);
+        const dur = Number(data.parsed.duration_s ?? 1);
+        const wavBlob = encodeSineWavBlob(freq, dur);
+        setWavDownloadUrl(URL.createObjectURL(wavBlob));
+        playWebAudioTone(freq, dur);
+      }
     } catch (err) {
       setMediaError(err instanceof Error ? err.message : "Ollama request failed");
     } finally {
@@ -190,11 +332,37 @@ export function VegaDashboard() {
     }
   };
 
-  const isDark = theme === "dark";
+  const handleImageLoad = () => {
+    setImgStatus("loaded");
+  };
+
+  const handleImageError = () => {
+    if (imgRetries < 3) {
+      setImgRetries((r) => r + 1);
+      setImgSeed(Math.floor(Math.random() * 1_000_000));
+      setImgStatus("loading");
+    } else {
+      setImgStatus("error");
+    }
+  };
+
+  const handleManualImageRetry = () => {
+    setImgRetries(0);
+    setImgSeed(Math.floor(Math.random() * 1_000_000));
+    setImgStatus("loading");
+  };
+
+  const isDark = resolvedTheme === "dark";
+  const imagePromptText =
+    typeof mediaResult?.parsed?.prompt === "string" ? mediaResult.parsed.prompt : "";
+  const pollinationsUrl = imagePromptText
+    ? `https://image.pollinations.ai/prompt/${encodeURIComponent(
+        imagePromptText
+      )}?width=512&height=512&nologo=true&seed=${imgSeed}`
+    : "";
 
   return (
     <div className="relative min-h-screen overflow-hidden bg-background text-foreground transition-colors duration-300">
-      {/* Subtle ambient glow */}
       <div className="pointer-events-none fixed inset-x-0 top-0 -z-10 h-96 bg-gradient-to-b from-emerald-500/10 via-sky-500/5 to-transparent blur-3xl" />
 
       <motion.div
@@ -204,26 +372,26 @@ export function VegaDashboard() {
         className="mx-auto flex max-w-5xl flex-col gap-6 px-4 py-8 sm:px-6 lg:px-8"
       >
         {/* Header */}
-        <header className="flex flex-col justify-between gap-4 border-b border-border/70 pb-6 sm:flex-row sm:items-center">
+        <header className="flex flex-col justify-between gap-4 border-b border-border pb-6 sm:flex-row sm:items-center">
           <div className="flex items-center gap-3.5">
-            <div className="relative flex h-11 w-11 items-center justify-center rounded-xl border border-emerald-500/30 bg-emerald-500/10 text-emerald-500 shadow-lg shadow-emerald-500/15">
+            <div className="relative flex h-11 w-11 items-center justify-center rounded-xl border border-emerald-500/30 bg-emerald-500/10 text-emerald-600 shadow-lg shadow-emerald-500/15 dark:text-emerald-400">
               <Cpu className="h-6 w-6" />
-              <span className="absolute -right-1 -top-1 h-2.5 w-2.5 rounded-full bg-emerald-400 ring-2 ring-background" />
+              <span className="absolute -right-1 -top-1 h-2.5 w-2.5 rounded-full bg-emerald-500 ring-2 ring-background" />
             </div>
             <div>
               <div className="flex items-center gap-2.5">
-                <h1 className="bg-gradient-to-r from-emerald-500 via-sky-500 to-indigo-500 bg-clip-text text-2xl font-bold tracking-tight text-transparent">
+                <h1 className="bg-gradient-to-r from-emerald-600 via-sky-600 to-indigo-600 bg-clip-text text-2xl font-bold tracking-tight text-transparent dark:from-emerald-400 dark:via-sky-400 dark:to-indigo-400">
                   VEGA
                 </h1>
                 <Badge
                   variant="outline"
-                  className="border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300"
+                  className="border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
                 >
                   Edge Robotics AI
                 </Badge>
               </div>
               <p className="text-sm text-muted-foreground">
-                Fast Grounded Robotics Reasoning · Sub-millisecond WASM Gate
+                Fast Grounded Robotics Reasoning · WebWorker WASM + Ollama
               </p>
             </div>
           </div>
@@ -231,7 +399,7 @@ export function VegaDashboard() {
           <div className="flex items-center gap-2.5">
             <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1.5 text-xs text-muted-foreground shadow-xs">
               <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-500" />
-              WASM + Ollama Ready
+              WASM Worker Ready
             </span>
 
             {mounted && (
@@ -241,7 +409,7 @@ export function VegaDashboard() {
                 size="icon"
                 aria-label="Toggle theme"
                 onClick={() => setTheme(isDark ? "light" : "dark")}
-                className="rounded-full border-border bg-card"
+                className="rounded-full border-border bg-card text-foreground"
               >
                 {isDark ? (
                   <Sun className="h-4 w-4 text-amber-400" />
@@ -255,13 +423,13 @@ export function VegaDashboard() {
 
         {/* Main Tabs */}
         <Tabs defaultValue="telemetry" className="w-full">
-          <TabsList className="grid w-full max-w-lg grid-cols-2 border border-border bg-muted/60 p-1">
+          <TabsList className="grid w-full max-w-lg grid-cols-2 border border-border bg-muted p-1">
             <TabsTrigger value="telemetry" className="gap-2">
-              <Activity className="h-4 w-4 text-emerald-500" />
+              <Activity className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
               Telemetry &amp; Grounding
             </TabsTrigger>
             <TabsTrigger value="media" className="gap-2">
-              <Sparkles className="h-4 w-4 text-sky-500" />
+              <Sparkles className="h-4 w-4 text-sky-600 dark:text-sky-400" />
               Agentic Media Generation
             </TabsTrigger>
           </TabsList>
@@ -274,14 +442,15 @@ export function VegaDashboard() {
               transition={{ duration: 0.25 }}
               className="grid gap-5 lg:grid-cols-5"
             >
-              <Card className="border-border/70 bg-card/80 shadow-lg backdrop-blur-md lg:col-span-3">
+              <Card className="border-border bg-card text-card-foreground shadow-lg lg:col-span-3">
                 <CardHeader>
                   <CardTitle className="flex items-center gap-2 text-base">
-                    <Terminal className="h-4 w-4 text-emerald-500" />
-                    The &lt;1ms Telemetry Gate
+                    <Terminal className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                    The &lt;1ms Telemetry Gate (Web Worker)
                   </CardTitle>
                   <CardDescription>
-                    Evaluate JSON telemetry and operator queries before LLM generation.
+                    Runs compiled Rust WASM <code>process_graph</code> inside{" "}
+                    <code>swarm.worker.ts</code>.
                   </CardDescription>
                 </CardHeader>
 
@@ -313,7 +482,7 @@ export function VegaDashboard() {
                         rows={3}
                         value={telemetryJson}
                         onChange={(e) => setTelemetryJson(e.target.value)}
-                        className="w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-xs text-emerald-600 shadow-xs outline-none ring-offset-background focus-visible:ring-2 focus-visible:ring-ring dark:text-emerald-300"
+                        className="w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-xs text-emerald-700 shadow-xs outline-none ring-offset-background focus-visible:ring-2 focus-visible:ring-ring dark:text-emerald-300"
                       />
                     </div>
 
@@ -343,27 +512,21 @@ export function VegaDashboard() {
                     </div>
                   </form>
 
-                  {gateError && (
-                    <div className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive">
-                      {gateError}
-                    </div>
-                  )}
-
                   <div className="space-y-2 pt-1">
                     <p className="text-xs font-medium text-muted-foreground">
-                      Execution History
+                      Worker Execution History
                     </p>
-                    <ScrollArea className="h-40 rounded-lg border border-border bg-muted/30 p-3">
+                    <ScrollArea className="h-40 rounded-lg border border-border bg-muted/40 p-3">
                       {gateHistory.length === 0 ? (
                         <p className="text-xs text-muted-foreground">
-                          Click <strong>Run Gate</strong> to benchmark the &lt;1ms Rust WASM gate.
+                          Click <strong>Run Gate</strong> to execute the Rust WASM worker.
                         </p>
                       ) : (
                         <div className="space-y-2">
                           {gateHistory.map((item) => (
                             <div
                               key={item.id}
-                              className="rounded-md border border-border/70 bg-card p-2.5 text-xs"
+                              className="rounded-md border border-border bg-card p-2.5 text-xs text-card-foreground"
                             >
                               <div className="flex items-center justify-between gap-2">
                                 <span className="truncate font-medium">{item.query}</span>
@@ -376,8 +539,8 @@ export function VegaDashboard() {
                                   variant="outline"
                                   className={
                                     item.fallback
-                                      ? "border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-300"
-                                      : "border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300"
+                                      ? "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+                                      : "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
                                   }
                                 >
                                   fallback: {String(item.fallback)}
@@ -398,13 +561,13 @@ export function VegaDashboard() {
               </Card>
 
               {/* Live Metrics Panel */}
-              <Card className="border-border/70 bg-card/80 shadow-lg backdrop-blur-md lg:col-span-2">
+              <Card className="border-border bg-card text-card-foreground shadow-lg lg:col-span-2">
                 <CardHeader>
                   <CardTitle className="flex items-center gap-2 text-base">
                     <Zap className="h-4 w-4 text-amber-500" />
                     Live Metrics
                   </CardTitle>
-                  <CardDescription>Verified graph pruning telemetry</CardDescription>
+                  <CardDescription>Real WebWorker WASM telemetry</CardDescription>
                 </CardHeader>
 
                 <CardContent className="space-y-3.5">
@@ -427,14 +590,14 @@ export function VegaDashboard() {
                     <div className="mt-2">
                       {latestGate ? (
                         latestGate.fallback ? (
-                          <Badge className="gap-1.5 bg-amber-500/20 text-amber-700 hover:bg-amber-500/20 dark:text-amber-300">
+                          <Badge className="gap-1.5 bg-amber-500/20 text-amber-800 hover:bg-amber-500/20 dark:text-amber-300">
                             <ShieldAlert className="h-3.5 w-3.5" />
                             fallback: true (OOD)
                           </Badge>
                         ) : (
-                          <Badge className="gap-1.5 bg-emerald-500/20 text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300">
+                          <Badge className="gap-1.5 bg-emerald-500/20 text-emerald-800 hover:bg-emerald-500/20 dark:text-emerald-300">
                             <CheckCircle2 className="h-3.5 w-3.5" />
-                            fallback: false (Grounded)
+                            fallback: false
                           </Badge>
                         )
                       ) : (
@@ -468,8 +631,8 @@ export function VegaDashboard() {
                     <p className="text-[11px] uppercase tracking-wider text-muted-foreground">
                       Grounded Response
                     </p>
-                    <p className="mt-1.5 text-sm font-medium leading-relaxed">
-                      {latestGate?.answer_template ?? "Run the WASM gate to see output."}
+                    <p className="mt-1.5 text-sm font-medium leading-relaxed text-foreground">
+                      {latestGate?.response ?? "Run the WASM gate to see output."}
                     </p>
                   </div>
                 </CardContent>
@@ -484,15 +647,15 @@ export function VegaDashboard() {
               animate={{ opacity: 1, y: 0 }}
               transition={{ duration: 0.25 }}
             >
-              <Card className="border-border/70 bg-card/80 shadow-lg backdrop-blur-md">
+              <Card className="border-border bg-card text-card-foreground shadow-lg">
                 <CardHeader>
                   <CardTitle className="flex items-center gap-2 text-base">
-                    <AudioWaveform className="h-4 w-4 text-sky-500" />
-                    The Orchestrator (Ollama → Image / Audio)
+                    <AudioWaveform className="h-4 w-4 text-sky-600 dark:text-sky-400" />
+                    The Orchestrator (Ollama JSON Schema → Web Audio / Pollinations)
                   </CardTitle>
                   <CardDescription>
-                    Calls <code className="text-foreground">http://127.0.0.1:11434/api/generate</code>{" "}
-                    with strict JSON output and renders the generated media.
+                    Calls <code>http://127.0.0.1:11434/api/generate</code> with strict JSON
+                    schema and renders real media.
                   </CardDescription>
                 </CardHeader>
 
@@ -557,60 +720,130 @@ export function VegaDashboard() {
                         </span>
                       </div>
 
-                      <pre className="overflow-x-auto rounded-xl border border-border bg-muted/50 p-4 font-mono text-xs text-emerald-700 dark:text-emerald-300">
+                      <pre className="overflow-x-auto rounded-xl border border-border bg-muted/60 p-4 font-mono text-xs text-emerald-700 dark:text-emerald-300">
                         {JSON.stringify(mediaResult.parsed ?? mediaResult.raw, null, 2)}
                       </pre>
 
-                      {mediaResult.parsed?.action === "image" &&
-                        typeof mediaResult.parsed.prompt === "string" && (
-                          <div className="space-y-3 rounded-xl border border-sky-500/30 bg-sky-500/5 p-4">
-                            <div className="flex items-center gap-2 text-sm font-medium text-sky-600 dark:text-sky-300">
+                      {/* Image Branch with Loading Skeleton & 3x Retry */}
+                      {mediaResult.parsed?.action === "image" && imagePromptText && (
+                        <div className="space-y-3 rounded-xl border border-sky-500/30 bg-sky-500/5 p-4">
+                          <div className="flex items-center justify-between text-sm font-medium text-sky-700 dark:text-sky-300">
+                            <span className="flex items-center gap-2">
                               <ImageIcon className="h-4 w-4" />
                               Rendered Image (Pollinations)
+                            </span>
+                            {imgStatus === "loading" && imgRetries > 0 && (
+                              <span className="text-xs text-muted-foreground">
+                                Retrying ({imgRetries}/3)...
+                              </span>
+                            )}
+                          </div>
+
+                          {imgStatus === "loading" && (
+                            <div className="h-64 w-full max-w-md animate-pulse rounded-lg border border-border bg-muted" />
+                          )}
+
+                          {imgStatus === "error" ? (
+                            <div className="flex max-w-md flex-col items-start gap-3 rounded-lg border border-destructive/40 bg-destructive/10 p-4 text-xs text-destructive">
+                              <p>
+                                Failed to load generated image from Pollinations after 3 retries.
+                              </p>
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                onClick={handleManualImageRetry}
+                                className="gap-1.5"
+                              >
+                                <RefreshCw className="h-3.5 w-3.5" />
+                                Retry
+                              </Button>
                             </div>
-                            {/* eslint-disable-next-line @next/next/no-img-element */}
+                          ) : (
+                            /* eslint-disable-next-line @next/next/no-img-element */
                             <img
-                              src={`https://image.pollinations.ai/prompt/${encodeURIComponent(
-                                mediaResult.parsed.prompt
-                              )}?width=512&height=512&nologo=true`}
-                              alt={mediaResult.parsed.prompt}
+                              key={`${pollinationsUrl}`}
+                              src={pollinationsUrl}
+                              alt={imagePromptText}
                               width={512}
                               height={512}
-                              className="h-auto w-full max-w-md rounded-lg border border-border shadow-md"
+                              onLoad={handleImageLoad}
+                              onError={handleImageError}
+                              className={
+                                imgStatus === "loaded"
+                                  ? "h-auto w-full max-w-md rounded-lg border border-border shadow-md"
+                                  : "hidden"
+                              }
                             />
-                          </div>
-                        )}
+                          )}
+                        </div>
+                      )}
 
+                      {/* Audio Branch (Web Audio API + AnalyserNode Canvas + Inline WAV Encoder) */}
                       {mediaResult.parsed?.action === "audio" && (
-                        <div className="flex flex-col justify-between gap-4 rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-4 sm:flex-row sm:items-center">
-                          <div className="space-y-1">
-                            <p className="text-sm font-medium text-emerald-700 dark:text-emerald-300">
-                              Audio Alert Ready
-                            </p>
-                            <p className="font-mono text-xs text-muted-foreground">
-                              {mediaResult.parsed.freq_hz ?? 1000} Hz ·{" "}
-                              {mediaResult.parsed.duration_s ?? 1} s
-                            </p>
+                        <div className="space-y-4 rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-4">
+                          <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+                            <div className="space-y-1">
+                              <p className="text-sm font-medium text-emerald-700 dark:text-emerald-300">
+                                Web Audio API Synthesizer
+                              </p>
+                              <p className="font-mono text-xs text-muted-foreground">
+                                {Number(mediaResult.parsed.freq_hz ?? 1000)} Hz ·{" "}
+                                {Number(mediaResult.parsed.duration_s ?? 1)} s · OscillatorNode +
+                                AnalyserNode
+                              </p>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2">
+                              <Button
+                                type="button"
+                                size="sm"
+                                onClick={() =>
+                                  playWebAudioTone(
+                                    Number(mediaResult.parsed?.freq_hz ?? 1000),
+                                    Number(mediaResult.parsed?.duration_s ?? 1)
+                                  )
+                                }
+                                disabled={isPlayingAudio}
+                                className="gap-1.5 bg-emerald-600 text-white hover:bg-emerald-500"
+                              >
+                                <Play className="h-3.5 w-3.5" />
+                                {isPlayingAudio ? "Playing..." : "Play Beep"}
+                              </Button>
+
+                              {wavDownloadUrl && (
+                                <a
+                                  href={wavDownloadUrl}
+                                  download="vega_output_audio.wav"
+                                  className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border bg-card px-3 text-xs font-medium text-foreground transition hover:bg-muted"
+                                >
+                                  <Download className="h-3.5 w-3.5" />
+                                  Download .wav
+                                </a>
+                              )}
+                            </div>
                           </div>
 
-                          <div className="flex flex-wrap items-center gap-3">
-                            <audio controls src="/vega_output_audio.wav" className="h-9" />
-                            <a
-                              href="/vega_output_audio.wav"
-                              download="vega_output_audio.wav"
-                              className="inline-flex h-9 items-center gap-1.5 rounded-md bg-emerald-600 px-3 text-xs font-medium text-white transition hover:bg-emerald-500"
-                            >
-                              <Download className="h-3.5 w-3.5" />
-                              Download .wav
-                            </a>
-                          </div>
+                          <canvas
+                            ref={canvasRef}
+                            width={600}
+                            height={90}
+                            className="h-24 w-full rounded-lg border border-border bg-card"
+                          />
+                        </div>
+                      )}
+
+                      {/* Text Fallback Branch */}
+                      {mediaResult.parsed?.action === "text" && (
+                        <div className="rounded-xl border border-border bg-muted/40 p-4 text-sm text-foreground">
+                          {String(mediaResult.parsed.response ?? mediaResult.raw)}
                         </div>
                       )}
                     </div>
                   )}
                 </CardContent>
 
-                <CardFooter className="border-t border-border/70 text-xs text-muted-foreground">
+                <CardFooter className="border-t border-border text-xs text-muted-foreground">
                   Requires local Ollama running at 127.0.0.1:11434 with
                   yakkshit/vega-unified-0.5b.
                 </CardFooter>

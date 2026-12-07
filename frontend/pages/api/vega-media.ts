@@ -3,6 +3,18 @@ import type { NextApiRequest, NextApiResponse } from "next";
 const OLLAMA_URL = "http://127.0.0.1:11434/api/generate";
 const OLLAMA_MODEL = "yakkshit/vega-unified-0.5b";
 
+const OLLAMA_JSON_SCHEMA = {
+  type: "object",
+  properties: {
+    action: { type: "string", enum: ["audio", "image", "text"] },
+    freq_hz: { type: "number" },
+    duration_s: { type: "number" },
+    prompt: { type: "string" },
+    response: { type: "string" },
+  },
+  required: ["action"],
+};
+
 export default async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method !== "POST") {
     return res.status(405).json({ error: "Method not allowed" });
@@ -14,9 +26,10 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   }
 
   const strictPrompt =
-    'SYSTEM: You are VEGA. If the user asks for an audio alert, output ONLY a JSON object: ' +
-    '{"action": "audio", "freq_hz": <number>, "duration_s": <number>}. ' +
+    'SYSTEM: You are VEGA. Output ONLY valid JSON matching the schema. ' +
+    'If the user asks for an audio alert, output {"action": "audio", "freq_hz": <number>, "duration_s": <number>}. ' +
     'If image, output {"action": "image", "prompt": "<description>"}. ' +
+    'Otherwise output {"action": "text", "response": "<answer>"}. ' +
     `USER: ${promptText}`;
 
   const start = performance.now();
@@ -28,7 +41,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
         model: OLLAMA_MODEL,
         prompt: strictPrompt,
         stream: false,
-        format: "json",
+        format: OLLAMA_JSON_SCHEMA,
         options: { temperature: 0.1 },
       }),
     });
@@ -42,13 +55,28 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     const raw = (data.response ?? "").trim();
     const latencyMs = Number((performance.now() - start).toFixed(1));
 
-    let parsed: Record<string, unknown> | null = null;
+    let parsed: Record<string, unknown> = { action: "text", response: raw };
     try {
-      parsed = JSON.parse(raw);
+      const candidate = JSON.parse(raw) as Record<string, unknown>;
+      const action = candidate?.action;
+      if (action === "audio" || action === "image" || action === "text") {
+        parsed = candidate;
+      } else {
+        parsed = { ...candidate, action: "text", response: String(candidate?.response ?? raw) };
+      }
     } catch {
       const match = raw.match(/\{[\s\S]*\}/);
       if (match) {
-        parsed = JSON.parse(match[0]);
+        try {
+          const candidate = JSON.parse(match[0]) as Record<string, unknown>;
+          const action = candidate?.action;
+          parsed =
+            action === "audio" || action === "image" || action === "text"
+              ? candidate
+              : { ...candidate, action: "text", response: String(candidate?.response ?? raw) };
+        } catch {
+          parsed = { action: "text", response: raw };
+        }
       }
     }
 
