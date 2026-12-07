@@ -238,7 +238,7 @@ export function ChatInterface() {
         </CardHeader>
 
         <CardContent className="p-0">
-          <ScrollArea className="h-[380px] px-4 py-4 sm:px-6">
+          <ScrollArea className="h-95 px-4 py-4 sm:px-6">
             <div className="flex flex-col gap-3">
               {messages.map((msg) => {
                 const isUser = msg.role === 'user';
