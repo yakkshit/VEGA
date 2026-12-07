@@ -32,6 +32,17 @@ async function main() {
   initSync({ module: wasmBytes });
 
   const items = loadRealPayloads(dataPath);
+
+  // Inject one fake 'bees' out-of-domain query into the 631 real records
+  items.push({
+    id: 'fake_bees_query',
+    query: 'Why do bees buzz near the hive?',
+    payload: JSON.stringify({
+      telemetry: { battery_pct: 10, velocity: 0, motor_temp: 65 },
+      query: 'Why do bees buzz near the hive?',
+    }),
+  });
+
   const iterations = items.length;
   const timingsMs = new Array(iterations);
   const outputs = new Array(iterations);
@@ -45,16 +56,29 @@ async function main() {
   }
 
   const templateCounts = {};
+  let beesResult = null;
   for (let i = 0; i < iterations; i++) {
     const parsed = JSON.parse(outputs[i]);
-    if (!parsed || typeof parsed.answer_template !== 'string' || !Array.isArray(parsed.anchors)) {
-      throw new Error(`Invalid output at index ${i}: missing answer_template or anchors`);
+    if (
+      !parsed ||
+      typeof parsed.answer_template !== 'string' ||
+      !Array.isArray(parsed.anchors) ||
+      typeof parsed.fallback !== 'boolean'
+    ) {
+      throw new Error(`Invalid output at index ${i}: missing answer_template, anchors, or fallback`);
+    }
+    if (items[i].id === 'fake_bees_query') {
+      beesResult = parsed;
     }
     templateCounts[parsed.answer_template] = (templateCounts[parsed.answer_template] || 0) + 1;
   }
 
-  console.log(`Verified all ${iterations} outputs contain valid answer_template and anchors.`);
-  console.log('Sample answer_template (first record):', JSON.parse(outputs[0]).answer_template);
+  if (!beesResult || beesResult.fallback !== true) {
+    throw new Error(`Expected fallback: true for fake 'bees' query, got: ${JSON.stringify(beesResult)}`);
+  }
+
+  console.log(`Verified all ${iterations} outputs (631 real + 1 injected 'bees' query).`);
+  console.log("Injected 'bees' query output:", JSON.stringify(beesResult));
   console.log('Answer template distribution:', templateCounts);
 
   const totalMs = timingsMs.reduce((acc, t) => acc + t, 0);
@@ -65,7 +89,7 @@ async function main() {
   const p95Ms = percentile(sorted, 95);
   const p99Ms = percentile(sorted, 99);
 
-  console.log(`\nBenchmark results (${iterations} real records):`);
+  console.log(`\nBenchmark results (${iterations} records):`);
   console.log(`1) Average time: ${avgMs.toFixed(6)} ms`);
   console.log(`2) p50 time:     ${p50Ms.toFixed(6)} ms`);
   console.log(`3) p95 time:     ${p95Ms.toFixed(6)} ms`);
