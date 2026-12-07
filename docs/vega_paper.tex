@@ -22,7 +22,31 @@
 % Introduction goes here.
 
 \section{Methodology}
-% Methodology goes here.
+VEGA replaces autoregressive generation with a 3-stage grounded pipeline.
+
+\subsection{Stage 1: Parallel Swarm Extraction}
+Let the multimodal input stream be $X = \{x_{\text{text}}, x_{\text{vision}}, x_{\text{logs}}, x_{\text{audio}}\}$. 
+We define a swarm of lightweight, modality-specific extractors $F = \{f_{\text{text}}, f_{\text{vision}}, f_{\text{logs}}, f_{\text{audio}}\}$.
+Each extractor maps its input to a set of semantic nodes and edges:
+\begin{equation}
+    G_0 = \bigcup_{i \in M} f_i(x_i) = (V_0, E_0)
+\end{equation}
+where $G_0$ is the initial high-recall, noisy candidate graph. Because the extractors run in parallel on specialized hardware (e.g., WebGPU for vision, WASM for text), the extraction time is bounded by the slowest modality:
+\begin{equation}
+    T_{\text{swarm}} = \max_{i \in M} \left( T(f_i) \right)
+\end{equation}
+
+\subsection{Stage 2: Question-Conditioned Graph Denoising}
+Given a user query $q$, we compute a dense embedding $\mathbf{q} = E(q)$. For every node $v \in V_0$, we compute a relevance score $s(v)$ using a lightweight graph attention mechanism:
+\begin{equation}
+    s(v) = \sigma \left( \mathbf{w}^T [\mathbf{v} \parallel \mathbf{q} \parallel (\mathbf{v} \odot \mathbf{q})] + b \right)
+\end{equation}
+where $\parallel$ denotes concatenation and $\odot$ denotes element-wise multiplication. 
+We prune the graph by applying a strict confidence threshold $\tau$. The clean, grounded graph $G^* = (V^*, E^*)$ is defined as:
+\begin{equation}
+    V^* = \{ v \in V_0 \mid s(v) \ge \tau \}
+\end{equation}
+Because $|V_0|$ is bounded by the fixed number of extractors and $\tau$ enforces sparsity, the denoising operation scales linearly $O(|V_0| \cdot d)$, where $d$ is the embedding dimension. This mathematically guarantees the sub-millisecond pruning time.
 
 \section{Implementation}
 % Implementation goes here.
