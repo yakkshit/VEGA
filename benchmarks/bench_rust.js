@@ -44,29 +44,18 @@ async function main() {
     outputs[i] = out;
   }
 
-  const prunedMatches = [];
+  const templateCounts = {};
   for (let i = 0; i < iterations; i++) {
     const parsed = JSON.parse(outputs[i]);
-    if (!parsed || !Array.isArray(parsed.nodes)) {
-      throw new Error(`Invalid output at index ${i}: missing nodes array`);
+    if (!parsed || typeof parsed.answer_template !== 'string' || !Array.isArray(parsed.anchors)) {
+      throw new Error(`Invalid output at index ${i}: missing answer_template or anchors`);
     }
-    if (parsed.nodes.length > 0) {
-      prunedMatches.push({
-        id: items[i].id,
-        query: items[i].query,
-        nodes: parsed.nodes,
-      });
-    }
+    templateCounts[parsed.answer_template] = (templateCounts[parsed.answer_template] || 0) + 1;
   }
 
-  console.log(`Verified all ${iterations} outputs contain a valid nodes array.`);
-  console.log(`Records with final pruned nodes (weight > 2.5): ${prunedMatches.length}`);
-  if (prunedMatches.length > 0) {
-    console.log('Sample final pruned nodes:');
-    console.log(JSON.stringify(prunedMatches.slice(0, 5), null, 2));
-  } else {
-    console.log('Final pruned nodes (first 3 records):', outputs.slice(0, 3));
-  }
+  console.log(`Verified all ${iterations} outputs contain valid answer_template and anchors.`);
+  console.log('Sample answer_template (first record):', JSON.parse(outputs[0]).answer_template);
+  console.log('Answer template distribution:', templateCounts);
 
   const totalMs = timingsMs.reduce((acc, t) => acc + t, 0);
   const avgMs = totalMs / iterations;
