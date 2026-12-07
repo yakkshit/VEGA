@@ -8,29 +8,24 @@ function percentile(sorted, p) {
   return sorted[Math.max(0, Math.min(index, sorted.length - 1))];
 }
 
-function generateTelemetryPayloads(count) {
-  const payloads = new Array(count);
-  for (let i = 0; i < count; i++) {
-    payloads[i] = JSON.stringify({
-      battery_pct: Number((20 + Math.random() * 80).toFixed(2)),
-      velocity: Number((Math.random() * 15).toFixed(2)),
-      motor_temp: Number((35 + Math.random() * 45).toFixed(2)),
-    });
-  }
-  return payloads;
+function loadRealTelemetryPayloads(jsonPath) {
+  const raw = fs.readFileSync(jsonPath, 'utf8');
+  const records = JSON.parse(raw);
+  return records.map((record) => JSON.stringify(record.telemetry));
 }
 
 async function main() {
   const coreDir = path.resolve(__dirname, '../frontend/public/core');
   const wasmPath = path.join(coreDir, 'core_bg.wasm');
   const jsPath = path.join(coreDir, 'core.js');
+  const dataPath = path.resolve(__dirname, '../colab/data_prep/real_data.json');
 
   const wasmBytes = fs.readFileSync(wasmPath);
   const { initSync, process_graph } = await import(pathToFileURL(jsPath).href);
   initSync({ module: wasmBytes });
 
-  const iterations = 1000;
-  const payloads = generateTelemetryPayloads(iterations);
+  const payloads = loadRealTelemetryPayloads(dataPath);
+  const iterations = payloads.length;
   const timingsMs = new Array(iterations);
 
   for (let i = 0; i < iterations; i++) {
@@ -48,7 +43,7 @@ async function main() {
   const p95Ms = percentile(sorted, 95);
   const p99Ms = percentile(sorted, 99);
 
-  console.log(`Benchmark results (${iterations} iterations):`);
+  console.log(`Benchmark results (${iterations} real records):`);
   console.log(`1) Average time: ${avgMs.toFixed(6)} ms`);
   console.log(`2) p50 time:     ${p50Ms.toFixed(6)} ms`);
   console.log(`3) p95 time:     ${p95Ms.toFixed(6)} ms`);
