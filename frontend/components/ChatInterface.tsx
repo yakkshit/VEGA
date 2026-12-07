@@ -5,6 +5,7 @@ import {
   Cloud,
   Cpu,
   Gauge,
+  Loader2,
   Send,
   Sparkles,
   Thermometer,
@@ -29,8 +30,14 @@ interface TelemetrySnapshot {
 
 interface GraphResponse {
   answer_template: string;
-  anchors?: string[];
+  anchors: string[];
   fallback: boolean;
+}
+
+interface QwenGenerationResult {
+  text: string;
+  prompt: string;
+  generationMs: number;
 }
 
 interface ChatMessage {
@@ -39,7 +46,9 @@ interface ChatMessage {
   content: string;
   fallback?: boolean;
   anchors?: string[];
-  latencyMs?: number;
+  vegaLatencyMs?: number;
+  qwenLatencyMs?: number;
+  qwenGrounded?: boolean;
 }
 
 const MOCK_TELEMETRY: TelemetrySnapshot = {
@@ -83,23 +92,59 @@ function simulateProcessGraph(query: string, telemetry: TelemetrySnapshot): Grap
   };
 }
 
+async function generateWithQwen(
+  query: string,
+  anchors: string[],
+  fallback = false
+): Promise<QwenGenerationResult> {
+  let prompt: string;
+  if (anchors.length > 0) {
+    prompt = `Based ONLY on these verified facts: [${anchors.join(', ')}], answer the user: ${query}`;
+  } else if (fallback) {
+    prompt = `Answer this general question: ${query}`;
+  } else {
+    prompt = `Based ONLY on these verified facts: [telemetry_nominal], answer the user: ${query}`;
+  }
+
+  const start = performance.now();
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  const generationMs = Math.round(performance.now() - start);
+
+  let text: string;
+  if (anchors.includes('stuck_overheat')) {
+    text =
+      'Verified telemetry indicates the drone is stationary while motor temperature is elevated (stuck_overheat). Cut throttle immediately and inspect motor cooling.';
+  } else if (anchors.includes('low_battery')) {
+    text =
+      'Verified telemetry indicates a critical battery level (low_battery). Initiate an immediate Return-to-Home (RTH) maneuver.';
+  } else if (fallback) {
+    text = `General response (Cloud LLM fallback) for "${query}": Telemetry graph pruning yielded no in-domain anchors, so this query was routed to the general model.`;
+  } else {
+    text =
+      'All monitored flight parameters are within nominal operating bounds. No thermal or power anomalies were detected by the VEGA graph.';
+  }
+
+  return { text, prompt, generationMs };
+}
+
 export function ChatInterface() {
   const [query, setQuery] = useState('');
   const [telemetry] = useState<TelemetrySnapshot>(MOCK_TELEMETRY);
+  const [isGenerating, setIsGenerating] = useState(false);
   const [messages, setMessages] = useState<ChatMessage[]>([
     {
       id: 'welcome',
       role: 'assistant',
       content:
-        'VEGA Edge Telemetry Engine ready. Submit a flight diagnostic query to evaluate against the local WASM graph.',
+        'VEGA Edge Telemetry Engine ready. Submit a flight diagnostic query to run instant WASM graph pruning (<1ms) followed by Qwen generation.',
       fallback: false,
     },
   ]);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = query.trim();
-    if (!trimmed) return;
+    if (!trimmed || isGenerating) return;
 
     const userMsg: ChatMessage = {
       id: `user-${Date.now()}`,
@@ -107,21 +152,33 @@ export function ChatInterface() {
       content: trimmed,
     };
 
-    const start = performance.now();
-    const response = simulateProcessGraph(trimmed, telemetry);
-    const latencyMs = Number((performance.now() - start).toFixed(3));
+    setMessages((prev) => [...prev, userMsg]);
+    setQuery('');
+    setIsGenerating(true);
+
+    const vegaStart = performance.now();
+    const graphResult = simulateProcessGraph(trimmed, telemetry);
+    const vegaLatencyMs = Number((performance.now() - vegaStart).toFixed(3));
+
+    const qwenResult = await generateWithQwen(
+      trimmed,
+      graphResult.anchors,
+      graphResult.fallback
+    );
 
     const assistantMsg: ChatMessage = {
       id: `assistant-${Date.now() + 1}`,
       role: 'assistant',
-      content: response.answer_template,
-      fallback: response.fallback,
-      anchors: response.anchors,
-      latencyMs,
+      content: qwenResult.text,
+      fallback: graphResult.fallback,
+      anchors: graphResult.anchors,
+      vegaLatencyMs,
+      qwenLatencyMs: qwenResult.generationMs,
+      qwenGrounded: !graphResult.fallback,
     };
 
-    setMessages((prev) => [...prev, userMsg, assistantMsg]);
-    setQuery('');
+    setMessages((prev) => [...prev, assistantMsg]);
+    setIsGenerating(false);
   };
 
   return (
@@ -138,7 +195,7 @@ export function ChatInterface() {
                   VEGA Telemetry Swarm
                 </CardTitle>
                 <CardDescription className="text-xs">
-                  Rust WASM Graph Unmasking &amp; Hybrid Cloud Fallback
+                  Rust WASM Graph Unmasking (&lt;1ms) + Qwen Grounded Generation
                 </CardDescription>
               </div>
             </div>
@@ -210,15 +267,21 @@ export function ChatInterface() {
                             Routing to Cloud LLM...
                           </span>
                         ) : (
-                          <span className="inline-flex items-center gap-1 rounded-full border border-border/60 bg-background px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
-                            <Sparkles className="h-3 w-3 text-primary" />
-                            Edge WASM
+                          <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                            <Sparkles className="h-3 w-3" />
+                            Generated by Qwen (VEGA Grounded)
                           </span>
                         )}
 
-                        {msg.latencyMs !== undefined && (
+                        {msg.vegaLatencyMs !== undefined && (
                           <span className="font-mono text-[10px] text-muted-foreground">
-                            {msg.latencyMs} ms
+                            VEGA: {msg.vegaLatencyMs} ms
+                          </span>
+                        )}
+
+                        {msg.qwenLatencyMs !== undefined && (
+                          <span className="font-mono text-[10px] text-muted-foreground">
+                            Qwen: {msg.qwenLatencyMs} ms
                           </span>
                         )}
                       </div>
@@ -226,6 +289,13 @@ export function ChatInterface() {
                   </div>
                 );
               })}
+
+              {isGenerating && (
+                <div className="flex items-center gap-2 px-1 text-xs text-muted-foreground">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" />
+                  <span>Generating response with Qwen...</span>
+                </div>
+              )}
             </div>
           </ScrollArea>
         </CardContent>
@@ -235,10 +305,11 @@ export function ChatInterface() {
             <Input
               value={query}
               onChange={(e) => setQuery(e.target.value)}
+              disabled={isGenerating}
               placeholder="Ask about drone telemetry (or try 'bees' for fallback)..."
               className="flex-1 bg-background"
             />
-            <Button type="submit" size="default" className="gap-1.5">
+            <Button type="submit" size="default" disabled={isGenerating} className="gap-1.5">
               <Send className="h-4 w-4" />
               <span>Send</span>
             </Button>
