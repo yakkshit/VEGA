@@ -27,13 +27,23 @@ async function main() {
   const payloads = loadRealTelemetryPayloads(dataPath);
   const iterations = payloads.length;
   const timingsMs = new Array(iterations);
+  const outputs = new Array(iterations);
 
   for (let i = 0; i < iterations; i++) {
     const start = performance.now();
-    process_graph(payloads[i]);
+    const out = process_graph(payloads[i]);
     const end = performance.now();
     timingsMs[i] = end - start;
+    outputs[i] = out;
   }
+
+  for (let i = 0; i < iterations; i++) {
+    const parsed = JSON.parse(outputs[i]);
+    if (!parsed || !Array.isArray(parsed.nodes)) {
+      throw new Error(`Invalid output at index ${i}: missing nodes array`);
+    }
+  }
+  console.log(`Verified all ${iterations} outputs contain a valid nodes array.`);
 
   const totalMs = timingsMs.reduce((acc, t) => acc + t, 0);
   const avgMs = totalMs / iterations;
