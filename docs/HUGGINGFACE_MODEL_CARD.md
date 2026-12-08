@@ -54,6 +54,13 @@ model = Qwen2VLForConditionalGeneration.from_pretrained(model_id, device_map="au
 ## Why This Matters for Industry
 VEGA demonstrates that we do not need large GPU clusters to achieve grounded, reliable AI. By architecting the reasoning pipeline from the ground up, VEGA delivers sub-millisecond edge graph pruning, grounded decoding, and a compact deployment footprint (`1.58 GB` 4-bit VRAM / `1.53 GB` `Q8_0` GGUF), making it suitable for autonomous robotics, IoT, and edge computing.
 
+## Benchmarks (Measured)
+- **Rust/WASM Edge Gate (`632` DJI telemetry + OOD payloads)**: `0.0149 ms` avg, `0.0073 ms` p50, `0.0379 ms` p99.
+- **Joint LoRA + Graph Head Training (Colab T4)**:
+  - Grounded Text Accuracy: `0/4` (untrained) → **`3/4`** (trained)
+  - Graph Anchor Accuracy: `0/4` (untrained) → **`2/4`** (trained)
+  - Inference Latency: `2544.4 ms` → **`1293.9 ms`**
+
 ## Citation & Paper
 ```bibtex
 @article{asodi2024vega,
@@ -64,6 +71,8 @@ VEGA demonstrates that we do not need large GPU clusters to achieve grounded, re
 }
 ```
 
-## Contact & Opportunities
+## Contact & Hiring
+I am **open for hiring** (AI/Robotics Engineer, ML Systems Architect, or Agentic AI roles). Reach out directly at **[yakkshit.com](https://yakkshit.com)**.
+- **Website**: [yakkshit.com](https://yakkshit.com)
 - **GitHub**: [github.com/yakkshit](https://github.com/yakkshit)
 - **Project Repo**: [github.com/yakkshit/VEGA](https://github.com/yakkshit/VEGA)
