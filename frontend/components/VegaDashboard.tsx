@@ -146,6 +146,7 @@ export function VegaDashboard() {
   const [localImageLoading, setLocalImageLoading] = useState(false);
   const [localImageError, setLocalImageError] = useState<string | null>(null);
   const [localImageLatencyMs, setLocalImageLatencyMs] = useState<number | null>(null);
+  const [imageLogs, setImageLogs] = useState<string[]>([]);
 
   useEffect(() => {
     setMounted(true);
@@ -321,6 +322,22 @@ export function VegaDashboard() {
     setLocalImageError(null);
     setLocalImageUrl(null);
     setLocalImageLatencyMs(null);
+
+    const pollLogs = async () => {
+      try {
+        const logRes = await fetch("/api/vega-image");
+        if (logRes.ok) {
+          const logData = await logRes.json();
+          if (Array.isArray(logData.logs)) setImageLogs(logData.logs);
+        }
+      } catch {
+        // ignore log poll errors
+      }
+    };
+
+    const intervalId = setInterval(pollLogs, 700);
+    pollLogs();
+
     try {
       const res = await fetch("/api/vega-image", {
         method: "POST",
@@ -328,6 +345,7 @@ export function VegaDashboard() {
         body: JSON.stringify({ prompt: promptText }),
       });
       const data = await res.json();
+      if (Array.isArray(data.logs)) setImageLogs(data.logs);
       if (!res.ok) {
         throw new Error(data.error || "Local SD-Turbo generation failed");
       }
@@ -336,6 +354,7 @@ export function VegaDashboard() {
     } catch (err) {
       setLocalImageError(err instanceof Error ? err.message : "Local SD-Turbo error");
     } finally {
+      clearInterval(intervalId);
       setLocalImageLoading(false);
     }
   }, []);
@@ -812,6 +831,17 @@ export function VegaDashboard() {
                                 <Download className="h-3.5 w-3.5" />
                                 Download .png
                               </a>
+                            </div>
+                          )}
+
+                          {imageLogs.length > 0 && (
+                            <div className="rounded-lg border border-border bg-muted/50 p-3">
+                              <p className="mb-1.5 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
+                                Live SD-Turbo Logs (logs/sd_turbo_server.log)
+                              </p>
+                              <pre className="max-h-32 overflow-y-auto font-mono text-[11px] leading-relaxed text-muted-foreground">
+                                {imageLogs.join("\n")}
+                              </pre>
                             </div>
                           )}
                         </div>
