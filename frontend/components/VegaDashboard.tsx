@@ -141,6 +141,12 @@ export function VegaDashboard() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const animFrameRef = useRef<number | null>(null);
 
+  // Local SD-Turbo image state
+  const [localImageUrl, setLocalImageUrl] = useState<string | null>(null);
+  const [localImageLoading, setLocalImageLoading] = useState(false);
+  const [localImageError, setLocalImageError] = useState<string | null>(null);
+  const [localImageLatencyMs, setLocalImageLatencyMs] = useState<number | null>(null);
+
   useEffect(() => {
     setMounted(true);
     return () => {
@@ -310,12 +316,38 @@ export function VegaDashboard() {
     }
   };
 
+  const generateLocalImage = useCallback(async (promptText: string) => {
+    setLocalImageLoading(true);
+    setLocalImageError(null);
+    setLocalImageUrl(null);
+    setLocalImageLatencyMs(null);
+    try {
+      const res = await fetch("/api/vega-image", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt: promptText }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Local SD-Turbo generation failed");
+      }
+      setLocalImageUrl(data.image_data_url);
+      setLocalImageLatencyMs(data.latency_ms ?? null);
+    } catch (err) {
+      setLocalImageError(err instanceof Error ? err.message : "Local SD-Turbo error");
+    } finally {
+      setLocalImageLoading(false);
+    }
+  }, []);
+
   const handleMediaSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!mediaPrompt.trim()) return;
 
     setMediaError(null);
     setMediaLoading(true);
+    setLocalImageUrl(null);
+    setLocalImageError(null);
 
     if (wavDownloadUrl) {
       URL.revokeObjectURL(wavDownloadUrl);
@@ -341,6 +373,8 @@ export function VegaDashboard() {
         const wavBlob = encodeSineWavBlob(freq, dur);
         setWavDownloadUrl(URL.createObjectURL(wavBlob));
         playWebAudioTone(freq, dur);
+      } else if (data.parsed?.action === "image" && typeof data.parsed.prompt === "string") {
+        generateLocalImage(data.parsed.prompt);
       }
     } catch (err) {
       setMediaError(err instanceof Error ? err.message : "Ollama request failed");
@@ -730,20 +764,56 @@ export function VegaDashboard() {
                         {JSON.stringify(mediaResult.parsed ?? mediaResult.raw, null, 2)}
                       </pre>
 
-                      {/* Image Branch (100% Local Prompt / Scene Output - No External API) */}
+                      {/* Image Branch (100% Local Offline SD-Turbo on Apple Silicon MPS) */}
                       {mediaResult.parsed?.action === "image" && imagePromptText && (
                         <div className="space-y-3 rounded-xl border border-sky-500/30 bg-sky-500/5 p-4">
-                          <div className="flex items-center gap-2 text-sm font-medium text-sky-700 dark:text-sky-300">
-                            <ImageIcon className="h-4 w-4" />
-                            Local Visual Prompt Output (Self-Hosted Ready)
+                          <div className="flex items-center justify-between text-sm font-medium text-sky-700 dark:text-sky-300">
+                            <span className="flex items-center gap-2">
+                              <ImageIcon className="h-4 w-4" />
+                              Local SD-Turbo Image (Offline Apple Silicon)
+                            </span>
+                            {localImageLatencyMs !== null && (
+                              <span className="font-mono text-xs">{localImageLatencyMs} ms</span>
+                            )}
                           </div>
-                          <p className="text-xs leading-relaxed text-foreground">
-                            {imagePromptText}
+
+                          <p className="text-xs text-muted-foreground">
+                            Prompt: <span className="text-foreground">{imagePromptText}</span>
                           </p>
-                          <p className="text-[11px] text-muted-foreground">
-                            External image APIs removed. Connect your local PyTorch/SD-Turbo
-                            decoder when self-hosting to render pixels offline.
-                          </p>
+
+                          {localImageLoading && (
+                            <div className="flex h-64 w-full max-w-md animate-pulse flex-col items-center justify-center gap-2 rounded-lg border border-border bg-muted text-xs text-muted-foreground">
+                              <Loader2 className="h-5 w-5 animate-spin text-sky-500" />
+                              <span>Rendering pixels locally with SD-Turbo...</span>
+                            </div>
+                          )}
+
+                          {localImageError && (
+                            <div className="max-w-md rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive">
+                              {localImageError}
+                            </div>
+                          )}
+
+                          {localImageUrl && (
+                            <div className="space-y-3">
+                              {/* eslint-disable-next-line @next/next/no-img-element */}
+                              <img
+                                src={localImageUrl}
+                                alt={imagePromptText}
+                                width={512}
+                                height={512}
+                                className="h-auto w-full max-w-md rounded-lg border border-border shadow-md"
+                              />
+                              <a
+                                href={localImageUrl}
+                                download="vega_output_image.png"
+                                className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border bg-card px-3 text-xs font-medium text-foreground transition hover:bg-muted"
+                              >
+                                <Download className="h-3.5 w-3.5" />
+                                Download .png
+                              </a>
+                            </div>
+                          )}
                         </div>
                       )}
 
