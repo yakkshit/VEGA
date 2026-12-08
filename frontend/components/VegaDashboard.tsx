@@ -118,12 +118,15 @@ export function VegaDashboard() {
   const { resolvedTheme, setTheme } = useTheme();
   const [mounted, setMounted] = useState(false);
 
-  // Tab 1 state (Real WASM Web Worker)
+  // Tab 1 state (Real WASM Web Worker + Local Ollama Text Model)
   const [telemetryJson, setTelemetryJson] = useState(PRESETS[0].telemetry);
   const [gateQuery, setGateQuery] = useState(PRESETS[0].query);
   const [gateLoading, setGateLoading] = useState(false);
   const [latestGate, setLatestGate] = useState<GateResponse | null>(null);
   const [gateHistory, setGateHistory] = useState<GateLogEntry[]>([]);
+  const [llmLoading, setLlmLoading] = useState(false);
+  const [llmText, setLlmText] = useState<string | null>(null);
+  const [llmLatencyMs, setLlmLatencyMs] = useState<number | null>(null);
   const workerRef = useRef<Worker | null>(null);
 
   // Tab 2 state (Ollama + Web Audio API + Pollinations retry)
@@ -219,6 +222,8 @@ export function VegaDashboard() {
   const handleGateSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setGateLoading(true);
+    setLlmText(null);
+    setLlmLatencyMs(null);
 
     try {
       if (!workerRef.current) {
@@ -244,7 +249,7 @@ export function VegaDashboard() {
         setGateLoading(false);
       };
 
-      worker.onmessage = (event: MessageEvent<GateResponse>) => {
+      worker.onmessage = async (event: MessageEvent<GateResponse>) => {
         const data = event.data;
         if (!data || typeof data.response !== "string") {
           applyFallbackUnknown();
@@ -262,6 +267,30 @@ export function VegaDashboard() {
           ...prev.slice(0, 19),
         ]);
         setGateLoading(false);
+
+        if (!normalized.fallback && normalized.anchors.length > 0) {
+          setLlmLoading(true);
+          try {
+            const chatRes = await fetch("/api/vega-chat", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                query: gateQuery,
+                anchors: normalized.anchors,
+                answer_template: normalized.response,
+              }),
+            });
+            const chatData = await chatRes.json();
+            if (chatRes.ok && chatData.text) {
+              setLlmText(chatData.text);
+              setLlmLatencyMs(chatData.latency_ms ?? null);
+            }
+          } catch {
+            // Ollama optional if offline
+          } finally {
+            setLlmLoading(false);
+          }
+        }
       };
 
       worker.onerror = () => {
@@ -592,12 +621,26 @@ export function VegaDashboard() {
 
                   <div className="rounded-xl border border-border bg-muted/40 p-4">
                     <p className="text-[11px] uppercase tracking-wider text-muted-foreground">
-                      Grounded Response
+                      Grounded Response (WASM Gate)
                     </p>
                     <p className="mt-1.5 text-sm font-medium leading-relaxed text-foreground">
                       {latestGate?.response ?? "Run the WASM gate to see output."}
                     </p>
                   </div>
+
+                  {(llmLoading || llmText) && (
+                    <div className="rounded-xl border border-sky-500/30 bg-sky-500/5 p-4">
+                      <div className="flex items-center justify-between text-[11px] uppercase tracking-wider text-sky-700 dark:text-sky-300">
+                        <span>Ollama Grounded Expansion</span>
+                        {llmLatencyMs !== null && (
+                          <span className="font-mono">{llmLatencyMs} ms</span>
+                        )}
+                      </div>
+                      <p className="mt-1.5 text-sm leading-relaxed text-foreground">
+                        {llmLoading ? "Generating with local Ollama..." : llmText}
+                      </p>
+                    </div>
+                  )}
                 </CardContent>
               </Card>
             </motion.div>
