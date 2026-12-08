@@ -11,7 +11,6 @@ import {
   Loader2,
   Moon,
   Play,
-  RefreshCw,
   Send,
   ShieldAlert,
   Sparkles,
@@ -138,11 +137,6 @@ export function VegaDashboard() {
   const [isPlayingAudio, setIsPlayingAudio] = useState(false);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const animFrameRef = useRef<number | null>(null);
-
-  // Image retry state
-  const [imgStatus, setImgStatus] = useState<"idle" | "loading" | "loaded" | "error">("idle");
-  const [imgRetries, setImgRetries] = useState(0);
-  const [imgSeed, setImgSeed] = useState(() => Math.floor(Math.random() * 1_000_000));
 
   useEffect(() => {
     setMounted(true);
@@ -293,8 +287,6 @@ export function VegaDashboard() {
 
     setMediaError(null);
     setMediaLoading(true);
-    setImgStatus("idle");
-    setImgRetries(0);
 
     if (wavDownloadUrl) {
       URL.revokeObjectURL(wavDownloadUrl);
@@ -314,11 +306,7 @@ export function VegaDashboard() {
 
       setMediaResult(data);
 
-      if (data.parsed?.action === "image" && data.parsed.prompt) {
-        setImgSeed(Math.floor(Math.random() * 1_000_000));
-        setImgRetries(0);
-        setImgStatus("loading");
-      } else if (data.parsed?.action === "audio") {
+      if (data.parsed?.action === "audio") {
         const freq = Number(data.parsed.freq_hz ?? 1000);
         const dur = Number(data.parsed.duration_s ?? 1);
         const wavBlob = encodeSineWavBlob(freq, dur);
@@ -332,34 +320,9 @@ export function VegaDashboard() {
     }
   };
 
-  const handleImageLoad = () => {
-    setImgStatus("loaded");
-  };
-
-  const handleImageError = () => {
-    if (imgRetries < 3) {
-      setImgRetries((r) => r + 1);
-      setImgSeed(Math.floor(Math.random() * 1_000_000));
-      setImgStatus("loading");
-    } else {
-      setImgStatus("error");
-    }
-  };
-
-  const handleManualImageRetry = () => {
-    setImgRetries(0);
-    setImgSeed(Math.floor(Math.random() * 1_000_000));
-    setImgStatus("loading");
-  };
-
   const isDark = resolvedTheme === "dark";
   const imagePromptText =
     typeof mediaResult?.parsed?.prompt === "string" ? mediaResult.parsed.prompt : "";
-  const pollinationsUrl = imagePromptText
-    ? `https://image.pollinations.ai/prompt/${encodeURIComponent(
-        imagePromptText
-      )}?width=512&height=512&nologo=true&seed=${imgSeed}`
-    : "";
 
   return (
     <div className="relative min-h-screen overflow-hidden bg-background text-foreground transition-colors duration-300">
@@ -649,9 +612,9 @@ export function VegaDashboard() {
             >
               <Card className="border-border bg-card text-card-foreground shadow-lg">
                 <CardHeader>
-                  <CardTitle className="flex items-center gap-2 text-base">
+                    <CardTitle className="flex items-center gap-2 text-base">
                     <AudioWaveform className="h-4 w-4 text-sky-600 dark:text-sky-400" />
-                    The Orchestrator (Ollama JSON Schema → Web Audio / Pollinations)
+                    The Orchestrator (Ollama JSON Schema → Local Media)
                   </CardTitle>
                   <CardDescription>
                     Calls <code>http://127.0.0.1:11434/api/generate</code> with strict JSON
@@ -724,58 +687,20 @@ export function VegaDashboard() {
                         {JSON.stringify(mediaResult.parsed ?? mediaResult.raw, null, 2)}
                       </pre>
 
-                      {/* Image Branch with Loading Skeleton & 3x Retry */}
+                      {/* Image Branch (100% Local Prompt / Scene Output - No External API) */}
                       {mediaResult.parsed?.action === "image" && imagePromptText && (
                         <div className="space-y-3 rounded-xl border border-sky-500/30 bg-sky-500/5 p-4">
-                          <div className="flex items-center justify-between text-sm font-medium text-sky-700 dark:text-sky-300">
-                            <span className="flex items-center gap-2">
-                              <ImageIcon className="h-4 w-4" />
-                              Rendered Image (Pollinations)
-                            </span>
-                            {imgStatus === "loading" && imgRetries > 0 && (
-                              <span className="text-xs text-muted-foreground">
-                                Retrying ({imgRetries}/3)...
-                              </span>
-                            )}
+                          <div className="flex items-center gap-2 text-sm font-medium text-sky-700 dark:text-sky-300">
+                            <ImageIcon className="h-4 w-4" />
+                            Local Visual Prompt Output (Self-Hosted Ready)
                           </div>
-
-                          {imgStatus === "loading" && (
-                            <div className="h-64 w-full max-w-md animate-pulse rounded-lg border border-border bg-muted" />
-                          )}
-
-                          {imgStatus === "error" ? (
-                            <div className="flex max-w-md flex-col items-start gap-3 rounded-lg border border-destructive/40 bg-destructive/10 p-4 text-xs text-destructive">
-                              <p>
-                                Failed to load generated image from Pollinations after 3 retries.
-                              </p>
-                              <Button
-                                type="button"
-                                size="sm"
-                                variant="outline"
-                                onClick={handleManualImageRetry}
-                                className="gap-1.5"
-                              >
-                                <RefreshCw className="h-3.5 w-3.5" />
-                                Retry
-                              </Button>
-                            </div>
-                          ) : (
-                            /* eslint-disable-next-line @next/next/no-img-element */
-                            <img
-                              key={`${pollinationsUrl}`}
-                              src={pollinationsUrl}
-                              alt={imagePromptText}
-                              width={512}
-                              height={512}
-                              onLoad={handleImageLoad}
-                              onError={handleImageError}
-                              className={
-                                imgStatus === "loaded"
-                                  ? "h-auto w-full max-w-md rounded-lg border border-border shadow-md"
-                                  : "hidden"
-                              }
-                            />
-                          )}
+                          <p className="text-xs leading-relaxed text-foreground">
+                            {imagePromptText}
+                          </p>
+                          <p className="text-[11px] text-muted-foreground">
+                            External image APIs removed. Connect your local PyTorch/SD-Turbo
+                            decoder when self-hosting to render pixels offline.
+                          </p>
                         </div>
                       )}
 
