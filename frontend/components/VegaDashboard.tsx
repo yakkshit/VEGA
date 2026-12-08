@@ -4,6 +4,7 @@ import { useTheme } from "next-themes";
 import {
   Activity,
   AudioWaveform,
+  Box,
   CheckCircle2,
   Cpu,
   Download,
@@ -18,6 +19,7 @@ import {
   Terminal,
   Zap,
 } from "lucide-react";
+import { VegaUnderTheHood } from "@/components/VegaUnderTheHood";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -468,7 +470,7 @@ export function VegaDashboard() {
 
         {/* Main Tabs */}
         <Tabs defaultValue="telemetry" className="w-full">
-          <TabsList className="grid w-full max-w-lg grid-cols-2 border border-border bg-muted p-1">
+          <TabsList className="grid h-auto w-full max-w-2xl grid-cols-1 gap-1 border border-border bg-muted p-1 sm:grid-cols-3">
             <TabsTrigger value="telemetry" className="gap-2">
               <Activity className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
               Telemetry &amp; Grounding
@@ -476,6 +478,10 @@ export function VegaDashboard() {
             <TabsTrigger value="media" className="gap-2">
               <Sparkles className="h-4 w-4 text-sky-600 dark:text-sky-400" />
               Agentic Media Generation
+            </TabsTrigger>
+            <TabsTrigger value="under-the-hood" className="gap-2">
+              <Box className="h-4 w-4 text-purple-600 dark:text-purple-400" />
+              Under the Hood (3D)
             </TabsTrigger>
           </TabsList>
 
@@ -917,6 +923,11 @@ export function VegaDashboard() {
                 </CardFooter>
               </Card>
             </motion.div>
+          </TabsContent>
+
+          {/* TAB 3: Under the Hood (3D Space & Math) */}
+          <TabsContent value="under-the-hood" className="mt-5">
+            <VegaUnderTheHood />
           </TabsContent>
         </Tabs>
       </motion.div>
